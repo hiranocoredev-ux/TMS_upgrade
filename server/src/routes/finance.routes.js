@@ -28,7 +28,8 @@ import {
 } from "../utils/financeCalculations.js";
 import dotenv from "dotenv";
 import FinancePeriod from "../models/FinancePeriod.js";
-import { toCents, leftToPlan, weekBudgetProblem } from "../utils/planBudget.js";
+import { toCents, leftToPlan, weekBudgetProblem, weeksCoverMonth, monthFullyPlanned } from "../utils/planBudget.js";
+import { monthEndDateKey } from "../utils/businessMonth.js";
 import Group from "../models/Group.js";
 import * as financeOverviewController from "../controllers/financeOverviewController.js";
 import {
@@ -2047,8 +2048,11 @@ const weekGoalsInMonth = async (userId, month, excludePlanId = null) => {
  *   monthlyGoal / monthlySubmitted  the member's monthly plan (null when none)
  *   plannedOther                    week targets already set in the other weeks
  *   left                            monthly plan minus plannedOther (never below 0)
- *   isLastOpenWeek                  every other week of the month already has a target,
- *                                   so this one must take exactly `left`
+ *   weeksComplete                   the month's weeks reach its last day (no further
+ *                                   full week fits), so no more weeks will be added
+ *   isLastOpenWeek                  weeksComplete and every other week already has a
+ *                                   target, so this one must take exactly `left`
+ *   fullyPlanned                    the other weeks already add up to the monthly plan
  */
 const weekBudgetFor = async (userId, periodId, excludePlanId = null) => {
   const period = await FinancePeriod.findById(periodId).select("_id month").lean();
@@ -2057,8 +2061,16 @@ const weekBudgetFor = async (userId, periodId, excludePlanId = null) => {
     MonthlyFinancialPlan.findOne({ userId, month: period.month })
       .select("monthlyFinancialGoal submittedAt")
       .lean(),
-    FinancePeriod.find({ month: period.month }).select("_id").lean(),
+    FinancePeriod.find({ month: period.month }).select("_id endDate").lean(),
   ]);
+  const latestEnd = monthPeriods.reduce(
+    (max, p) => (p.endDate && new Date(p.endDate) > max ? new Date(p.endDate) : max),
+    new Date(0),
+  );
+  const weeksComplete = weeksCoverMonth(
+    latestEnd.getTime() > 0 ? latestEnd.toISOString().slice(0, 10) : null,
+    monthEndDateKey(period.month),
+  );
   const otherPeriodIds = monthPeriods
     .map((p) => String(p._id))
     .filter((id) => id !== String(period._id));
@@ -2070,15 +2082,30 @@ const weekBudgetFor = async (userId, periodId, excludePlanId = null) => {
   const plannedOther = others.reduce((sum, p) => sum + (Number(p.periodicFinancialGoal) || 0), 0);
   const plannedPeriods = new Set(others.map((p) => String(p.periodId)));
   const monthlyGoal = monthly ? Number(monthly.monthlyFinancialGoal) || 0 : null;
-  return {
+  const budget = {
     month: period.month,
     monthlyGoal,
     monthlySubmitted: !!monthly?.submittedAt,
     plannedOther,
     left: leftToPlan(monthlyGoal, plannedOther),
-    isLastOpenWeek: otherPeriodIds.every((id) => plannedPeriods.has(id)),
+    weeksComplete,
+    isLastOpenWeek: weeksComplete && otherPeriodIds.every((id) => plannedPeriods.has(id)),
   };
+  budget.fullyPlanned = monthFullyPlanned(budget);
+  return budget;
 };
+
+/** Once a member's weeks add up to the monthly plan, only the super admin adds entries. */
+const monthFullyPlannedResponse = (res) =>
+  res
+    .status(403)
+    .json(
+      createErrorResponse(
+        "MONTH_FULLY_PLANNED",
+        "This member's week plans already add up to the monthly plan. Only the super admin can add further entries.",
+        403,
+      ),
+    );
 
 // ============================================
 // WEEKLY RELEASE (FRIDAY 5 PM US EASTERN)
@@ -3317,10 +3344,12 @@ router.post(
       }
 
       // Week targets are split from the submitted monthly plan and add up to it.
-      const problem = weekBudgetProblem(
-        await weekBudgetFor(data.userId, data.periodId),
-        data.periodicFinancialGoal
-      );
+      const budget = await weekBudgetFor(data.userId, data.periodId);
+      // Once the weeks add up to the monthly plan, only the super admin adds entries.
+      if (budget?.fullyPlanned && !isSuperAdminRole(req.user?.role, req.user?.degree)) {
+        return monthFullyPlannedResponse(res);
+      }
+      const problem = weekBudgetProblem(budget, data.periodicFinancialGoal);
       if (problem) {
         return res.status(400).json(createErrorResponse(problem.code, problem.message, 400));
       }

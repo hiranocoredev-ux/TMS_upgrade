@@ -133,7 +133,9 @@
         </template>
         Each cell is that week's own target, with the income booked in it underneath.
         <strong>Month plan</strong> is the member's plan for the month: the week targets must add up to it exactly,
-        so the last unplanned week takes whatever is left. A week can be planned once the monthly plan is submitted.
+        so once the month's weeks reach its end, the last unplanned week takes whatever is left.
+        A week can be planned once the monthly plan is submitted. When the weeks add up to the monthly plan,
+        only the super admin can add further entries.
         🔒 marks a submitted week plan: it can no longer be changed (the super admin or Admin can unlock it).
         The latest week of the month is the active one.
       </p>

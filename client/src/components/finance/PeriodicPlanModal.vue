@@ -77,6 +77,11 @@
                 <p v-else-if="overBudget" class="plan-warning" role="alert">
                   Too high: the weeks would add up to more than the monthly plan. At most {{ formatMoney(budget.left) }}.
                 </p>
+                <p v-else-if="!budget.weeksComplete" class="plan-fixed">
+                  Split the monthly plan across the month's weeks: enter this week's share.
+                  When the month's last week is planned, the weeks must add up exactly to
+                  {{ formatMoney(budget.monthlyGoal) }}.
+                </p>
               </template>
             </div>
 
@@ -299,6 +304,7 @@ const firstInput = ref(null);
 
 /* ── Submitting locks the plan; only the super admin or Admin can unlock it ── */
 const isPlanAdmin = computed(() => hasAnyRole(authStore.user, [ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN]));
+const isSuperAdminUser = computed(() => hasAnyRole(authStore.user, [ROLES.SUPER_ADMIN]));
 const isLocked = computed(() => isEditing.value && !!props.plan?.submittedAt);
 /** Released on Friday 5 PM: unlocked or not, only a plan administrator may change it. */
 const releasedForMe = computed(() => isEditing.value && !!props.plan?.released && !isPlanAdmin.value);
@@ -350,6 +356,10 @@ const budgetBlock = computed(() => {
   }
   if (!b.monthlySubmitted) {
     return "This member's monthly plan for this month is not submitted yet. Submit it first — the week targets are split from it.";
+  }
+  // The weeks already add up to the monthly plan: only the super admin adds entries.
+  if (b.fullyPlanned && !isEditing.value && !isSuperAdminUser.value) {
+    return `This member's week plans already add up to the monthly plan (${formatMoney(b.monthlyGoal)}). Only the super admin can add further entries.`;
   }
   return '';
 });

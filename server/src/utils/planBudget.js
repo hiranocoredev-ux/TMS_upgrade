@@ -18,6 +18,33 @@ export const leftToPlan = (monthlyGoal, plannedOther) =>
     ? null
     : Math.max(0, (toCents(monthlyGoal) - toCents(plannedOther)) / 100);
 
+/** A YYYY-MM-DD key moved by whole days. */
+const addDays = (dateKey, days) => {
+  const [y, m, d] = String(dateKey).slice(0, 10).split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + days)).toISOString().slice(0, 10);
+};
+
+/**
+ * Whether the month's weeks are all set up: the latest week ends so close to
+ * the month's last day that no further full week fits after it. Until then the
+ * month can still get more weeks, so no week is "the last one" yet.
+ * @param {string|null} latestWeekEndKey  YYYY-MM-DD end of the month's latest week
+ * @param {string} monthEndKey            YYYY-MM-DD last day of the month
+ */
+export const weeksCoverMonth = (latestWeekEndKey, monthEndKey) =>
+  !!latestWeekEndKey && addDays(latestWeekEndKey, 7) > String(monthEndKey).slice(0, 10);
+
+/**
+ * The member's weeks already add up to the whole monthly plan: nothing is left
+ * to plan, so no one but the super admin may add a further week entry.
+ */
+export const monthFullyPlanned = (budget) =>
+  !!budget &&
+  budget.monthlyGoal !== null &&
+  budget.monthlyGoal !== undefined &&
+  toCents(budget.monthlyGoal) > 0 &&
+  toCents(budget.plannedOther) >= toCents(budget.monthlyGoal);
+
 /**
  * Why a week target breaks the month's budget, or null when it fits.
  * @param {null|{month:string, monthlyGoal:number|null, monthlySubmitted:boolean,
