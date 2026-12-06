@@ -109,6 +109,9 @@
       </div>
 
       <div v-else-if="data" class="sz-body" :class="{ 'is-refreshing': loading }">
+        <!-- Each team sees only its own rows until the week's Friday 5 PM (US Eastern). -->
+        <PlanReleaseNotice :release="data.release" kind="summary" :period-word="mode === 'month' ? 'month' : 'week'" />
+
         <!-- Weekly: transactions (or today) outside every week of the month never show in any week. -->
         <div v-if="weekCoverageNote" class="sz-coverage" role="status">
           <span class="sz-coverage__icon" aria-hidden="true">!</span>
@@ -432,6 +435,7 @@ import SummarizeProfileTargetsModal from '../components/summarize/SummarizeProfi
 import ProfileCountCell from '../components/summarize/ProfileCountCell.vue';
 import SummarizeGroupRanking from '../components/summarize/SummarizeGroupRanking.vue';
 import SummarizeMemberRanking from '../components/summarize/SummarizeMemberRanking.vue';
+import PlanReleaseNotice from '../components/finance/PlanReleaseNotice.vue';
 import { getSummarize, saveWorktimeDeduction } from '../services/summarize';
 import { getWorkflowChartData } from '../services/workflow';
 import { formatMonth, getNextMonth, getPreviousMonth } from '../utils/financeHelpers';

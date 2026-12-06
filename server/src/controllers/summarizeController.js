@@ -21,6 +21,8 @@ import { buildSummarize } from '../utils/summarize/buildSummarize.js';
 import { monthRangeDates } from '../utils/businessMonth.js';
 import { buildProfileSummarize } from '../utils/summarize/buildProfileSummarize.js';
 import { applyWeekendWorkRules } from '../services/summarizeWeekendRules.js';
+import { isGlobalFinanceViewer } from '../utils/financeTeamScope.js';
+import { periodReleaseAt, monthReleaseAt, RELEASE_TIMEZONE } from '../utils/planRelease.js';
 import {
   DEFAULT_GROUP_COUNT_PLAN,
   GROUP_COUNT_METRIC_VALUES,
@@ -94,14 +96,30 @@ export const getSummarize = async (req, res, next) => {
     // Weeks whose call / group counts make up this window.
     const periodIds = mode === 'week' ? (period ? [period._id] : []) : periods.map((p) => p._id);
 
-    /* ---------- members listed (every team, for every signed-in user) ---------- */
+    /* ---------- members listed ---------- */
+    // Each team sees only its own rows until the table is released: a week on
+    // its Friday at 5 PM (US Eastern), a month once its last week is released.
+    // Super admin, Admin and finance managers always see every team.
     const reqUser = req.user;
     const userQuery = { role: { $nin: NON_MEMBER_ROLES }, group: { $nin: ['SUPER_ADMIN', 'ADMIN', null, ''] } };
 
-    const [users, groups] = await Promise.all([
+    const releaseAt =
+      mode === 'week'
+        ? period
+          ? periodReleaseAt(period)
+          : null
+        : monthReleaseAt(periods, monthRange(month).end);
+    const released = !!releaseAt && Date.now() >= releaseAt.getTime();
+    const seesAll = isGlobalFinanceViewer(reqUser);
+    const teamOnly = !seesAll && !released;
+    const ownGroup = reqUser?.group || null;
+
+    const [allUsers, allGroups] = await Promise.all([
       User.find(userQuery).select('_id name email role group status avatarUrl workingRole').lean(),
       Group.find().select('code name sortOrder type').lean(),
     ]);
+    const users = teamOnly ? allUsers.filter((u) => !!ownGroup && u.group === ownGroup) : allUsers;
+    const groups = teamOnly ? allGroups.filter((g) => !!ownGroup && g.code === ownGroup) : allGroups;
     const userIds = users.map((u) => u._id);
 
     /* ---------- plans, transactions and weekly counts for the window ---------- */
@@ -244,6 +262,13 @@ export const getSummarize = async (req, res, next) => {
         canEditProfileTargets: isSuperAdmin(reqUser),
         profiles: profileSummary,
         weekCoverage,
+        release: {
+          timezone: RELEASE_TIMEZONE,
+          releaseAt: releaseAt ? releaseAt.toISOString() : null,
+          released,
+          teamOnly,
+          ownGroup: teamOnly ? ownGroup : null,
+        },
         ...summary,
       }),
     );

@@ -45,6 +45,8 @@
     </div>
 
     <template v-else>
+      <PlanReleaseNotice :release="release" kind="plans" />
+
       <div class="mp-table-wrap">
         <table class="mp-table">
           <thead>
@@ -85,10 +87,10 @@
                 v-for="m in MONTHS"
                 :key="m.key"
                 class="c-month"
-                :class="{ 'is-empty': !row.goals[m.key], 'is-editable': canEditRow(row) }"
-                @click="canEditRow(row) && openCell(row, m)"
+                :class="{ 'is-empty': !row.goals[m.key], 'is-editable': canOpenCell(row, m.key) }"
+                @click="canOpenCell(row, m.key) && openCell(row, m)"
               >
-                <button v-if="canEditRow(row)" type="button" class="mp-cell" :title="cellTitle(row, m)">
+                <button v-if="canOpenCell(row, m.key)" type="button" class="mp-cell" :title="cellTitle(row, m)">
                   {{ row.goals[m.key] ? money(row.goals[m.key]) : '—' }}
                   <span v-if="row.plans[m.key]?.locked" class="plan-lock" aria-label="Submitted">🔒</span>
                 </button>
@@ -110,7 +112,7 @@
           Click any month to set that member's goal<template v-if="editableGroup"> in your own team</template>.
         </template>
         Each cell is that member's own plan for the month. Results and totals live in Summarize.
-        🔒 marks a submitted plan: it can no longer be changed (the super admin can unlock it).
+        🔒 marks a submitted plan: it can no longer be changed (the super admin or Admin can unlock it).
       </p>
     </template>
 
@@ -129,6 +131,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import UserAvatar from '../components/UserAvatar.vue';
 import MonthlyPlanModal from '../components/finance/MonthlyPlanModal.vue';
+import PlanReleaseNotice from '../components/finance/PlanReleaseNotice.vue';
 import { fetchMonthlyPlanMatrix, getMonthlyPlan } from '../services/finance';
 import { getESTDateKey } from '../utils/timezoneHelpers';
 
@@ -161,6 +164,10 @@ const cells = ref([]);
 const canEdit = ref(false);
 /** null = every team, a code = that team only, '' = nothing. */
 const editableGroup = ref(null);
+/** Super admin / Admin: may open, unlock and correct any existing plan. */
+const canOverride = ref(false);
+/** Friday 5 PM release times and whether this viewer sees only their team. */
+const release = ref(null);
 const loading = ref(false);
 const error = ref('');
 
@@ -193,6 +200,8 @@ async function load() {
     cells.value = data.cells || [];
     canEdit.value = !!data.canEdit;
     editableGroup.value = data.editableGroup ?? null;
+    canOverride.value = !!data.canOverride;
+    release.value = data.release || null;
   } catch (err) {
     error.value = err?.response?.data?.message || err?.message || 'Could not load the monthly plans.';
   } finally {
@@ -210,7 +219,7 @@ const goalsByUser = computed(() => {
     const monthKey = String(cell.month || '').slice(5, 7);
     if (!monthKey) continue;
     const row = map.get(cell.userId) || map.set(cell.userId, {}).get(cell.userId);
-    row[monthKey] = { goal: cell.goal, planId: cell.planId, locked: !!cell.locked };
+    row[monthKey] = { goal: cell.goal, planId: cell.planId, locked: !!cell.locked, released: !!cell.released };
   }
   return map;
 });
@@ -275,9 +284,14 @@ const totals = computed(() => {
 /** A boss may set their own team's goals; a super admin anyone's. */
 const canEditRow = (row) => canEdit.value && (editableGroup.value === null || row.group === editableGroup.value);
 
+/** Admin may also open an existing plan of any team, to unlock and correct it. */
+const canOpenCell = (row, monthKey) => canEditRow(row) || (canOverride.value && !!row.plans[monthKey]?.planId);
+
 const cellTitle = (row, month) => {
   const head = `${row.name} · ${month.label} ${year.value} — `;
-  if (row.plans[month.key]?.locked) return `${head}${money(row.goals[month.key])}, submitted (read-only)`;
+  const plan = row.plans[month.key];
+  if (plan?.released) return `${head}${money(row.goals[month.key])}, released to all teams (only the super admin or Admin can change it)`;
+  if (plan?.locked) return `${head}${money(row.goals[month.key])}, submitted (read-only; shared with all teams on Friday 5 PM ET)`;
   return `${head}${row.goals[month.key] ? `${money(row.goals[month.key])}, not submitted yet: click to submit` : 'no plan, click to set one'}`;
 };
 

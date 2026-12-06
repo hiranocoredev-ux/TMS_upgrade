@@ -43,6 +43,8 @@ const monthlyFinancialPlanSchema = new mongoose.Schema({
    * stay editable until they are next submitted.
    */
   submittedAt: { type: Date, default: null },
+  // First submission; kept when unlocked so a released plan stays released.
+  firstSubmittedAt: { type: Date, default: null },
   submittedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }
 }, {
   timestamps: { createdAt: true, updatedAt: true }

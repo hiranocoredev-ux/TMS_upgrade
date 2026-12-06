@@ -2,7 +2,7 @@
   <div v-if="isOpen" class="modal-overlay">
     <div class="modal-content" @click.stop>
       <div class="modal-header">
-        <h2>{{ isLocked ? 'Week Plan' : isEditing ? 'Edit Week Plan' : 'Create Week Plan' }}</h2>
+        <h2>{{ isReadOnly ? 'Week Plan' : isEditing ? 'Edit Week Plan' : 'Create Week Plan' }}</h2>
         <button @click="close" class="modal-close">×</button>
       </div>
       <div class="modal-body">
@@ -11,7 +11,15 @@
           <span>
             <strong>Submitted{{ submittedLabel ? ` on ${submittedLabel}` : '' }}.</strong>
             This week plan can no longer be changed.
-            <template v-if="!canUnlock">Ask the super admin if it must be corrected.</template>
+            <template v-if="plan?.released"> It is in the released all-teams summary.</template>
+            <template v-if="!isPlanAdmin">Ask the super admin or Admin if it must be corrected.</template>
+          </span>
+        </div>
+        <div v-else-if="releasedForMe" class="plan-lock-banner" role="status">
+          <span class="plan-lock-banner__icon" aria-hidden="true">📢</span>
+          <span>
+            <strong>Released to all teams.</strong>
+            It was shared with everyone on Friday at 5 PM, so only the super admin or Admin can change it now.
           </span>
         </div>
         <p v-else-if="isEditing" class="plan-edit-note">Not submitted yet. It locks when you submit it.</p>
@@ -48,11 +56,11 @@
               step="0.01"
               v-model.number="formData.periodicFinancialGoal"
               required
-              :disabled="isLocked || goalFixed"
+              :disabled="isReadOnly || goalFixed"
             />
 
             <!-- How this week fits the member's monthly plan (weeks must add up to it exactly) -->
-            <div v-if="!isLocked && formData.userId && formData.periodId" class="week-budget" aria-live="polite">
+            <div v-if="!isReadOnly && formData.userId && formData.periodId" class="week-budget" aria-live="polite">
               <p v-if="budgetLoading" class="week-budget__muted">Checking the monthly plan…</p>
               <p v-else-if="budgetError" class="plan-warning" role="alert">{{ budgetError }}</p>
               <template v-else-if="budget">
@@ -82,14 +90,14 @@
           </div>
           <div class="form-group">
             <label>Note</label>
-            <ReportRichEditor v-model="formData.note" class="plan-note-editor" :disabled="isLocked" />
+            <ReportRichEditor v-model="formData.note" class="plan-note-editor" :disabled="isReadOnly" />
           </div>
           <div class="form-actions">
-            <button type="button" @click="close" class="btn-cancel">{{ isLocked ? 'Close' : 'Cancel' }}</button>
-            <button v-if="isLocked && canUnlock" type="button" class="btn-unlock" :disabled="unlocking" @click="unlock">
+            <button type="button" @click="close" class="btn-cancel">{{ isReadOnly ? 'Close' : 'Cancel' }}</button>
+            <button v-if="isLocked && isPlanAdmin" type="button" class="btn-unlock" :disabled="unlocking" @click="unlock">
               {{ unlocking ? 'Unlocking…' : '🔓 Unlock' }}
             </button>
-            <button v-if="!isReadOnlyAdmin && !isLocked" type="submit" class="btn-primary" :disabled="!canSubmit">
+            <button v-if="!adminCannotCreate && !isReadOnly" type="submit" class="btn-primary" :disabled="!canSubmit">
               Submit week plan
             </button>
           </div>
@@ -180,8 +188,8 @@ const close = () => {
 
 const save = async () => {
   if (saving.value) return;
-  // Admin (SYSTEM_ADMIN) is finance read-only: never creates or edits week plans.
-  if (isReadOnlyAdmin.value) return;
+  // Admin (SYSTEM_ADMIN) never creates week plans; it may only correct existing ones.
+  if (adminCannotCreate.value) return;
 
   if (!formData.value.periodId) {
     alert('Period is required');
@@ -223,8 +231,9 @@ const save = async () => {
 const authStore = useAuthStore();
 /** Super admin or finance manager: may plan for every team. */
 const isSuperAdmin = computed(() => canManageAllFinanceUser(authStore.user));
-/** Admin (SYSTEM_ADMIN): finance read-only, so the modal never saves. */
+/** Admin (SYSTEM_ADMIN): finance read-only, except correcting existing plans. */
 const isReadOnlyAdmin = computed(() => isReadOnlyFinanceAdmin(authStore.user));
+const adminCannotCreate = computed(() => isReadOnlyAdmin.value && !isEditing.value);
 
 /**
  * Users the viewer may plan for: super admin / finance manager -> every user,
@@ -288,9 +297,12 @@ watch(
 );
 const firstInput = ref(null);
 
-/* ── Submitting locks the plan; only the super admin can unlock it ── */
-const canUnlock = computed(() => hasAnyRole(authStore.user, [ROLES.SUPER_ADMIN]));
+/* ── Submitting locks the plan; only the super admin or Admin can unlock it ── */
+const isPlanAdmin = computed(() => hasAnyRole(authStore.user, [ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN]));
 const isLocked = computed(() => isEditing.value && !!props.plan?.submittedAt);
+/** Released on Friday 5 PM: unlocked or not, only a plan administrator may change it. */
+const releasedForMe = computed(() => isEditing.value && !!props.plan?.released && !isPlanAdmin.value);
+const isReadOnly = computed(() => isLocked.value || releasedForMe.value);
 const submittedLabel = computed(() => {
   const at = props.plan?.submittedAt;
   return at ? new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
@@ -309,7 +321,7 @@ async function loadBudget() {
   const { userId, periodId } = formData.value;
   budget.value = null;
   budgetError.value = '';
-  if (!props.isOpen || isLocked.value || !userId || !periodId) return;
+  if (!props.isOpen || isReadOnly.value || !userId || !periodId) return;
   const ticket = ++budgetRequest;
   budgetLoading.value = true;
   try {
@@ -324,7 +336,7 @@ async function loadBudget() {
   }
 }
 watch(
-  () => [props.isOpen, formData.value.userId, formData.value.periodId, props.plan?._id, isLocked.value],
+  () => [props.isOpen, formData.value.userId, formData.value.periodId, props.plan?._id, isReadOnly.value],
   loadBudget,
   { immediate: true },
 );
@@ -342,7 +354,7 @@ const budgetBlock = computed(() => {
   return '';
 });
 /** The month's last unplanned week takes exactly what is left. */
-const goalFixed = computed(() => !isLocked.value && !!budget.value && !budgetBlock.value && budget.value.isLastOpenWeek);
+const goalFixed = computed(() => !isReadOnly.value && !!budget.value && !budgetBlock.value && budget.value.isLastOpenWeek);
 watch(
   () => [goalFixed.value, budget.value?.left],
   () => {
@@ -354,7 +366,7 @@ const overBudget = computed(
 );
 const canSubmit = computed(
   () =>
-    !isLocked.value &&
+    !isReadOnly.value &&
     !saving.value &&
     !budgetLoading.value &&
     !budgetError.value &&
@@ -394,7 +406,7 @@ const confirmRows = computed(() => {
 
 /** The form's Submit opens the confirmation; the plan is sent only from there. */
 const requestSubmit = () => {
-  if (isReadOnlyAdmin.value || !canSubmit.value) return;
+  if (adminCannotCreate.value || !canSubmit.value) return;
   confirmOpen.value = true;
 };
 

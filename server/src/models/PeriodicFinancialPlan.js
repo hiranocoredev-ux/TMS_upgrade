@@ -33,6 +33,8 @@ const periodicFinancialPlanSchema = new mongoose.Schema({
 
   /** Set on submit: read-only from then on until the super admin unlocks it. */
   submittedAt: { type: Date, default: null },
+  // First submission; kept when unlocked so a released plan stays released.
+  firstSubmittedAt: { type: Date, default: null },
   submittedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }
 }, {
   timestamps: true

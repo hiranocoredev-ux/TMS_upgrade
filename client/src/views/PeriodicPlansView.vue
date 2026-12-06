@@ -55,6 +55,8 @@
     </div>
 
     <template v-else>
+      <PlanReleaseNotice :release="release" kind="plans" />
+
       <div class="wp-table-wrap">
         <table class="wp-table">
           <thead>
@@ -104,8 +106,9 @@
                 v-for="p in periods"
                 :key="p.id"
                 class="c-week"
-                :class="{ 'is-empty': !row.weeks[p.id]?.goal, 'is-editable': canEditRow(row), 'is-active': p.id === activePeriodId }"
-                @click="canEditRow(row) && openCell(row, p)"
+                :class="{ 'is-empty': !row.weeks[p.id]?.goal, 'is-editable': canOpenCell(row, p.id), 'is-active': p.id === activePeriodId }"
+                :title="weekCellTitle(row, p)"
+                @click="canOpenCell(row, p.id) && openCell(row, p)"
               >
                 <span class="wp-cell">
                   <span class="wp-cell__goal">
@@ -131,7 +134,7 @@
         Each cell is that week's own target, with the income booked in it underneath.
         <strong>Month plan</strong> is the member's plan for the month: the week targets must add up to it exactly,
         so the last unplanned week takes whatever is left. A week can be planned once the monthly plan is submitted.
-        🔒 marks a submitted week plan: it can no longer be changed (the super admin can unlock it).
+        🔒 marks a submitted week plan: it can no longer be changed (the super admin or Admin can unlock it).
         The latest week of the month is the active one.
       </p>
     </template>
@@ -155,6 +158,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import UserAvatar from '../components/UserAvatar.vue';
 import TmsNativeCalendarField from '../components/ui/TmsNativeCalendarField.vue';
 import PeriodicPlanModal from '../components/finance/PeriodicPlanModal.vue';
+import PlanReleaseNotice from '../components/finance/PlanReleaseNotice.vue';
 import { fetchPeriodicPlanMatrix, getPeriodicPlan } from '../services/finance';
 import { getESTMonthKey } from '../utils/timezoneHelpers';
 import { useAuthStore } from '../composables/useAuth';
@@ -176,6 +180,10 @@ const authStore = useAuthStore();
 const isReadOnlyAdmin = computed(() => isReadOnlyFinanceAdmin(authStore.user));
 /** null = every team, a code = that team only, '' = nothing. */
 const editableGroup = ref(null);
+/** Super admin / Admin: may open, unlock and correct any existing plan. */
+const canOverride = ref(false);
+/** Friday 5 PM release times and whether this viewer sees only their team. */
+const release = ref(null);
 const loading = ref(false);
 const error = ref('');
 
@@ -237,6 +245,8 @@ async function load() {
     monthlyGoals.value = data.monthlyGoals || [];
     canEdit.value = !!data.canEdit;
     editableGroup.value = data.editableGroup ?? null;
+    canOverride.value = !!data.canOverride;
+    release.value = data.release || null;
   } catch (err) {
     error.value = err?.response?.data?.message || err?.message || 'Could not load the weekly plans.';
   } finally {
@@ -268,6 +278,7 @@ const rows = computed(() =>
         income: found?.income || 0,
         planId: cell?.planId || '',
         locked: !!cell?.locked,
+        released: !!cell?.released,
       };
       weekTotal += weeks[period.id].goal;
       income += weeks[period.id].income;
@@ -323,6 +334,16 @@ const totals = computed(() => {
 
 /** A boss may set their own team's targets; a super admin anyone's. */
 const canEditRow = (row) => canEdit.value && (editableGroup.value === null || row.group === editableGroup.value);
+
+/** Admin may also open an existing week plan of any team, to unlock and correct it. */
+const canOpenCell = (row, periodId) => canEditRow(row) || (canOverride.value && !!row.weeks[periodId]?.planId);
+
+const weekCellTitle = (row, period) => {
+  const week = row.weeks[period.id];
+  if (week?.released) return 'Released to all teams: only the super admin or Admin can change it';
+  if (week?.locked) return 'Submitted (read-only): shared with all teams on Friday 5 PM ET';
+  return '';
+};
 
 const leftClass = (row) => {
   if (!row.monthGoal) return '';

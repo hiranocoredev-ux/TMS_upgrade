@@ -39,7 +39,8 @@ import {
   isGlobalFinanceViewer,
   FINANCE_META_GROUPS,
 } from "../utils/financeTeamScope.js";
-import { isSuperAdminRole, canManageAllFinanceUser, isReadOnlyFinanceAdmin, isNonMemberRole } from "../constants/roles.js";
+import { isSuperAdminRole, isSystemAdminRole, canManageAllFinanceUser, isReadOnlyFinanceAdmin, isNonMemberRole } from "../constants/roles.js";
+import { isReleased, lastReleaseAt, releaseInfo } from "../utils/planRelease.js";
 import {
   REVIEW,
   reviewStageOf,
@@ -2016,7 +2017,7 @@ router.get(
 // ============================================
 //
 // Monthly and week plans are submitted once and are then read-only; only the
-// super admin can unlock one. A member's week targets in a month must add up
+// super admin or Admin can unlock one. A member's week targets in a month must add up
 // exactly to their monthly plan: the running total may never go over it, and
 // the month's last unplanned week must take exactly what is left.
 
@@ -2026,7 +2027,7 @@ const planLockedResponse = (res, what) =>
     .json(
       createErrorResponse(
         "PLAN_LOCKED",
-        `This ${what} was submitted and can no longer be changed. Ask the super admin to unlock it.`,
+        `This ${what} was submitted and can no longer be changed. Ask the super admin or Admin to unlock it.`,
         409,
       ),
     );
@@ -2079,12 +2080,97 @@ const weekBudgetFor = async (userId, periodId, excludePlanId = null) => {
   };
 };
 
-/** Only the super admin may unlock a submitted plan. */
-const requireSuperAdminUnlock = (req, res, next) => {
-  if (isSuperAdminRole(req.user?.role, req.user?.degree)) return next();
+// ============================================
+// WEEKLY RELEASE (FRIDAY 5 PM US EASTERN)
+// ============================================
+//
+// Until released, a team's plans are visible only to that team and to the
+// finance-wide viewers (super admin, Admin, finance manager). Every Friday at
+// 5 PM Eastern every plan submitted before then is released to all teams; from
+// then on only a plan administrator (super admin or Admin) may change it.
+
+/** Super admin or Admin: may unlock any plan and change released plans. */
+const isPlanAdministrator = (user) =>
+  !!user && (isSuperAdminRole(user.role, user.degree) || isSystemAdminRole(user.role, user.degree));
+
+/** Only a plan administrator may unlock a submitted plan. */
+const requirePlanAdministrator = (req, res, next) => {
+  if (isPlanAdministrator(req.user)) return next();
   return res
     .status(403)
-    .json(createErrorResponse("ACCESS_DENIED", "Only the super admin can unlock a submitted plan", 403));
+    .json(createErrorResponse("ACCESS_DENIED", "Only the super admin or Admin can unlock a submitted plan", 403));
+};
+
+/** Plan edits: the usual finance managers, plus Admin (for released plans). */
+const requirePlanEditor = (req, res, next) => {
+  if (isPlanAdministrator(req.user)) return next();
+  return requireFinanceManager(req, res, next);
+};
+
+/**
+ * Which plans this viewer may see, as a predicate over (plan, ownerGroup).
+ * Finance-wide viewers see every plan; everyone else sees their own team's
+ * plans and the other teams' released ones.
+ */
+const planVisibility = (user, now = new Date()) => {
+  const releasedUpTo = lastReleaseAt(now);
+  const seesAll = isGlobalFinanceViewer(user);
+  const ownGroup = user?.group || null;
+  return {
+    seesAll,
+    ownGroup,
+    releasedUpTo,
+    released: (plan) => isReleased(plan, releasedUpTo),
+    canSee: (plan, ownerGroup) =>
+      seesAll || (!!ownGroup && ownerGroup === ownGroup) || isReleased(plan, releasedUpTo),
+  };
+};
+
+/** Release times and the viewer's scope, for the plan pages' banner. */
+const releasePayload = (vis) => ({
+  release: {
+    ...releaseInfo(),
+    lastReleaseAt: vis.releasedUpTo.toISOString(),
+    teamOnly: !vis.seesAll,
+    ownGroup: vis.seesAll ? null : vis.ownGroup,
+  },
+});
+
+const planReleasedResponse = (res, what) =>
+  res
+    .status(403)
+    .json(
+      createErrorResponse(
+        "PLAN_RELEASED",
+        `This ${what} is in the released summary (Friday 5 PM). Only the super admin or Admin can change it.`,
+        403,
+      ),
+    );
+
+const planHiddenResponse = (res) =>
+  res
+    .status(403)
+    .json(
+      createErrorResponse(
+        "PLAN_NOT_RELEASED",
+        "This plan belongs to another team and is shared with everyone on Friday at 5 PM (US Eastern).",
+        403,
+      ),
+    );
+
+/** Stamp a submission; the first one is kept for the weekly release. */
+const markSubmitted = (plan, user) => {
+  const now = new Date();
+  plan.submittedAt = now;
+  plan.submittedBy = user?._id || null;
+  if (!plan.firstSubmittedAt) plan.firstSubmittedAt = now;
+};
+
+/** Unlock: clear the submission but remember when it first went in. */
+const markUnlocked = (plan) => {
+  if (!plan.firstSubmittedAt && plan.submittedAt) plan.firstSubmittedAt = plan.submittedAt;
+  plan.submittedAt = null;
+  plan.submittedBy = null;
 };
 
 // ============================================
@@ -2173,6 +2259,7 @@ router.post(
         // Creating a plan submits it: it is read-only from now on.
         submittedAt: new Date(),
         submittedBy: req.user?._id || null,
+        firstSubmittedAt: new Date(),
       });
 
       await plan.save();
@@ -2233,7 +2320,7 @@ router.post(
 // PUT /finance/monthly-plans/:id - Update monthly plan (team managers)
 router.put(
   "/monthly-plans/:id",
-  requireFinanceManager,
+  requirePlanEditor,
   async (req, res, next) => {
     try {
       const plan = await MonthlyFinancialPlan.findById(req.params.id);
@@ -2252,7 +2339,7 @@ router.put(
 
       const planUser = await User.findById(plan.userId).select("group").lean();
       const reqGroup = req.user?.group;
-      if (req.user.role !== ROLES.SUPER_ADMIN && reqGroup && !["SUPER_ADMIN", "ADMIN"].includes(reqGroup)) {
+      if (!isPlanAdministrator(req.user) && req.user.role !== ROLES.SUPER_ADMIN && reqGroup && !["SUPER_ADMIN", "ADMIN"].includes(reqGroup)) {
         if (planUser?.group !== reqGroup) {
           return res
             .status(403)
@@ -2267,6 +2354,9 @@ router.put(
       }
 
       if (plan.submittedAt) return planLockedResponse(res, "monthly plan");
+      if (!isPlanAdministrator(req.user) && isReleased(plan, lastReleaseAt())) {
+        return planReleasedResponse(res, "monthly plan");
+      }
 
       const validatedData = updateMonthlyPlanSchema.parse(req.body);
 
@@ -2300,8 +2390,7 @@ router.put(
         plan.note = validatedData.note;
       }
       // Saving submits the plan: read-only from now on.
-      plan.submittedAt = new Date();
-      plan.submittedBy = req.user?._id || null;
+      markSubmitted(plan, req.user);
 
       await plan.save();
       await plan.populate("userId", "email name");
@@ -2345,8 +2434,8 @@ router.put(
   },
 );
 
-// POST /finance/monthly-plans/:id/unlock - Super admin makes a submitted plan editable again
-router.post("/monthly-plans/:id/unlock", requireSuperAdminUnlock, async (req, res, next) => {
+// POST /finance/monthly-plans/:id/unlock - Super admin or Admin makes a submitted plan editable again
+router.post("/monthly-plans/:id/unlock", requirePlanAdministrator, async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json(createErrorResponse("VALIDATION_ERROR", "Invalid plan id", 400));
@@ -2357,8 +2446,7 @@ router.post("/monthly-plans/:id/unlock", requireSuperAdminUnlock, async (req, re
         .status(404)
         .json(createErrorResponse("NOT_FOUND", "Monthly financial plan not found", 404));
     }
-    plan.submittedAt = null;
-    plan.submittedBy = null;
+    markUnlocked(plan);
     await plan.save();
     await plan.populate("userId", "email name");
 
@@ -2433,8 +2521,15 @@ const overviewMembers = async (user, groupCode) => {
  *   canEdit false            → read only
  *   editableGroup null       → any team (super admin / finance admin)
  *   editableGroup "<code>"   → that team only (its group boss)
+ *   canOverride true         → may also open, unlock and correct any existing
+ *                              plan, released or not (super admin / Admin)
  */
-const planEditScope = (user) => {
+const planEditScope = (user) => ({
+  ...basePlanEditScope(user),
+  canOverride: isPlanAdministrator(user),
+});
+
+const basePlanEditScope = (user) => {
   // Admin sees every team's plans but finance is read-only for them (unless also a finance manager).
   if (isReadOnlyFinanceAdmin(user)) return { canEdit: false, editableGroup: null };
   if (isGlobalFinanceViewer(user)) return { canEdit: true, editableGroup: null };
@@ -2469,23 +2564,31 @@ router.get("/monthly-plans/matrix", async (req, res, next) => {
           userId: { $in: memberIds },
           month: { $regex: `^${year}-` },
         })
-          .select("_id userId month monthlyFinancialGoal submittedAt")
+          .select("_id userId month monthlyFinancialGoal submittedAt firstSubmittedAt")
           .lean()
       : [];
+
+    // Other teams' plans appear once released (Friday 5 PM Eastern).
+    const vis = planVisibility(req.user);
+    const groupOf = new Map(members.map((m) => [m.id, m.group]));
 
     res.json(
       createSuccessResponse({
         year,
         groups,
         members,
-        cells: plans.map((p) => ({
-          planId: String(p._id),
-          userId: String(p.userId),
-          month: p.month,
-          goal: Number(p.monthlyFinancialGoal) || 0,
-          locked: !!p.submittedAt,
-        })),
+        cells: plans
+          .filter((p) => vis.canSee(p, groupOf.get(String(p.userId))))
+          .map((p) => ({
+            planId: String(p._id),
+            userId: String(p.userId),
+            month: p.month,
+            goal: Number(p.monthlyFinancialGoal) || 0,
+            locked: !!p.submittedAt,
+            released: vis.released(p),
+          })),
         ...planEditScope(req.user),
+        ...releasePayload(vis),
       }),
     );
   } catch (error) {
@@ -2601,7 +2704,13 @@ router.get("/monthly-plans/:id", async (req, res, next) => {
         );
     }
 
-    res.json(createSuccessResponse({ plan }));
+    const ownerGroup = plan.userId?._id
+      ? (await User.findById(plan.userId._id).select("group").lean())?.group
+      : null;
+    const vis = planVisibility(req.user);
+    if (!vis.canSee(plan, ownerGroup)) return planHiddenResponse(res);
+
+    res.json(createSuccessResponse({ plan: { ...plan.toObject(), released: vis.released(plan) } }));
   } catch (error) {
     next(error);
   }
@@ -3152,7 +3261,7 @@ const updatePeriodicPlanSchema = z.object({
  * reach here (requireFinanceManager).
  */
 const canManageWeekPlanFor = (reqUser, targetGroup) => {
-  if (canManageAllFinanceUser(reqUser)) return true;
+  if (canManageAllFinanceUser(reqUser) || isPlanAdministrator(reqUser)) return true;
   const reqGroup = reqUser.group;
   if (reqGroup && FINANCE_META_GROUPS.has(reqGroup)) return true;
   return !!reqGroup && targetGroup === reqGroup;
@@ -3224,6 +3333,7 @@ router.post(
         // Creating a week plan submits it: read-only from now on.
         submittedAt: new Date(),
         submittedBy: req.user?._id || null,
+        firstSubmittedAt: new Date(),
       });
 
       await periodicPlan.populate([
@@ -3253,7 +3363,7 @@ router.post(
 );
 router.put(
   '/periodic-plans/:id',
-  requireFinanceManager,
+  requirePlanEditor,
   async (req, res, next) => {
     try {
       const data = updatePeriodicPlanSchema.parse(req.body);
@@ -3282,6 +3392,9 @@ router.put(
       }
 
       if (periodicPlan.submittedAt) return planLockedResponse(res, 'week plan');
+      if (!isPlanAdministrator(req.user) && isReleased(periodicPlan, lastReleaseAt())) {
+        return planReleasedResponse(res, 'week plan');
+      }
 
       // The target (and week) after this change must still fit the month.
       const nextPeriodId = data.periodId || String(periodicPlan.periodId);
@@ -3332,8 +3445,7 @@ router.put(
         periodicPlan.note = data.note;
       }
       // Saving submits the week plan: read-only from now on.
-      periodicPlan.submittedAt = new Date();
-      periodicPlan.submittedBy = req.user?._id || null;
+      markSubmitted(periodicPlan, req.user);
 
       await periodicPlan.save();
       await periodicPlan.populate([
@@ -3374,6 +3486,14 @@ router.get('/periodic-plans/budget', async (req, res, next) => {
     if (!mongoose.isValidObjectId(userId) || !mongoose.isValidObjectId(periodId)) {
       return res.status(400).json(createErrorResponse('VALIDATION_ERROR', 'userId and periodId are required', 400));
     }
+    // The budget shows the member's monthly plan: only for who may plan for them.
+    const member = await User.findById(userId).select("group").lean();
+    if (!member) {
+      return res.status(404).json(createErrorResponse('USER_NOT_FOUND', 'User not found', 404));
+    }
+    if (!isGlobalFinanceViewer(req.user) && !canManageWeekPlanFor(req.user, member.group)) {
+      return res.status(403).json(createErrorResponse('ACCESS_DENIED', 'You can only plan for your own team', 403));
+    }
     const budget = await weekBudgetFor(
       userId,
       periodId,
@@ -3388,8 +3508,8 @@ router.get('/periodic-plans/budget', async (req, res, next) => {
   }
 });
 
-// POST /finance/periodic-plans/:id/unlock - Super admin makes a submitted week plan editable again
-router.post('/periodic-plans/:id/unlock', requireSuperAdminUnlock, async (req, res, next) => {
+// POST /finance/periodic-plans/:id/unlock - Super admin or Admin makes a submitted week plan editable again
+router.post('/periodic-plans/:id/unlock', requirePlanAdministrator, async (req, res, next) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) {
       return res.status(400).json(createErrorResponse('VALIDATION_ERROR', 'Invalid plan id', 400));
@@ -3398,8 +3518,7 @@ router.post('/periodic-plans/:id/unlock', requireSuperAdminUnlock, async (req, r
     if (!periodicPlan) {
       return res.status(404).json(createErrorResponse('NOT_FOUND', 'Week plan not found', 404));
     }
-    periodicPlan.submittedAt = null;
-    periodicPlan.submittedBy = null;
+    markUnlocked(periodicPlan);
     await periodicPlan.save();
     await periodicPlan.populate([
       { path: 'userId', select: 'email name group' },
@@ -3448,15 +3567,19 @@ router.get('/periodic-plans/matrix', async (req, res, next) => {
             userId: { $in: memberIds },
             periodId: { $in: periods.map((p) => p._id) },
           })
-            .select('_id userId periodId periodicFinancialGoal submittedAt')
+            .select('_id userId periodId periodicFinancialGoal submittedAt firstSubmittedAt')
             .lean()
         : [],
       memberIds.length
         ? MonthlyFinancialPlan.find({ userId: { $in: memberIds }, month })
-            .select('userId monthlyFinancialGoal submittedAt')
+            .select('userId monthlyFinancialGoal submittedAt firstSubmittedAt')
             .lean()
         : [],
     ]);
+
+    // Other teams' plans appear once released (Friday 5 PM Eastern).
+    const vis = planVisibility(req.user);
+    const groupOf = new Map(members.map((m) => [m.id, m.group]));
 
     // What each member has actually booked inside each week of the month.
     const income = new Map();
@@ -3499,20 +3622,27 @@ router.get('/periodic-plans/matrix', async (req, res, next) => {
           startDate: p.startDate,
           endDate: p.endDate,
         })),
-        cells: plans.map((p) => ({
-          planId: String(p._id),
-          userId: String(p.userId),
-          periodId: String(p.periodId),
-          goal: Number(p.periodicFinancialGoal) || 0,
-          income: income.get(`${p.userId}|${p.periodId}`) || 0,
-          locked: !!p.submittedAt,
-        })),
-        monthlyGoals: monthlyPlans.map((p) => ({
-          userId: String(p.userId),
-          goal: Number(p.monthlyFinancialGoal) || 0,
-          submitted: !!p.submittedAt,
-        })),
+        cells: plans
+          .filter((p) => vis.canSee(p, groupOf.get(String(p.userId))))
+          .map((p) => ({
+            planId: String(p._id),
+            userId: String(p.userId),
+            periodId: String(p.periodId),
+            goal: Number(p.periodicFinancialGoal) || 0,
+            income: income.get(`${p.userId}|${p.periodId}`) || 0,
+            locked: !!p.submittedAt,
+            released: vis.released(p),
+          })),
+        monthlyGoals: monthlyPlans
+          .filter((p) => vis.canSee(p, groupOf.get(String(p.userId))))
+          .map((p) => ({
+            userId: String(p.userId),
+            goal: Number(p.monthlyFinancialGoal) || 0,
+            submitted: !!p.submittedAt,
+            released: vis.released(p),
+          })),
         ...planEditScope(req.user),
+        ...releasePayload(vis),
       }),
     );
   } catch (error) {
@@ -3523,8 +3653,8 @@ router.get('/periodic-plans/matrix', async (req, res, next) => {
 /**
  * GET /finance/periodic-plans/:id
  *
- * One week plan, for the editor dialog. Week plans are readable by every
- * signed-in user, the same as the list below.
+ * One week plan, for the editor dialog. Readable by the plan's own team and
+ * the finance-wide viewers, and by everyone once released (Friday 5 PM).
  *
  * Registered after /periodic-plans/matrix so that path is never read as an id.
  */
@@ -3544,7 +3674,10 @@ router.get('/periodic-plans/:id', async (req, res, next) => {
       return res.status(404).json(createErrorResponse('NOT_FOUND', 'Week plan not found', 404));
     }
 
-    res.json(createSuccessResponse({ periodicPlan }));
+    const vis = planVisibility(req.user);
+    if (!vis.canSee(periodicPlan, periodicPlan.userId?.group)) return planHiddenResponse(res);
+
+    res.json(createSuccessResponse({ periodicPlan: { ...periodicPlan, released: vis.released(periodicPlan) } }));
   } catch (error) {
     next(error);
   }
@@ -3553,8 +3686,8 @@ router.get('/periodic-plans/:id', async (req, res, next) => {
 /**
  * GET /finance/periodic-plans?[userId=][&periodId=][&groupId=]
  *
- * Week plans are visible to every signed-in user, across all groups.
- * Each plan carries its week's income rollup so the list is correct for
+ * Each viewer gets their own team's plans and the other teams' released ones
+ * (finance-wide viewers get all of them). Each plan carries its week's income rollup so the list is correct for
  * groups whose transactions the viewer cannot list:
  *   actualIncome  = accepted income in the week
  *   pendingIncome = pending income in the week
@@ -3589,11 +3722,15 @@ router.get('/periodic-plans', async (req, res, next) => {
       query.periodId = periodId;
     }
 
-    const plans = await PeriodicFinancialPlan.find(query)
-      .populate('userId', 'email name group')
-      .populate('periodId')
-      .sort({ createdAt: -1 })
-      .lean();
+    // Other teams' plans appear once released (Friday 5 PM Eastern).
+    const vis = planVisibility(req.user);
+    const plans = (
+      await PeriodicFinancialPlan.find(query)
+        .populate('userId', 'email name group')
+        .populate('periodId')
+        .sort({ createdAt: -1 })
+        .lean()
+    ).filter((p) => vis.canSee(p, p.userId?.group));
 
     // Income rollup per plan: one aggregate over the covered users and date span.
     const withPeriod = plans.filter((p) => p.userId?._id && p.periodId?.startDate && p.periodId?.endDate);

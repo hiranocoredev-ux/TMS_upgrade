@@ -12,7 +12,15 @@
           <span>
             <strong>Submitted{{ submittedLabel ? ` on ${submittedLabel}` : '' }}.</strong>
             This plan can no longer be changed.
-            <template v-if="!isSuperAdmin">Ask the super admin if it must be corrected.</template>
+            <template v-if="plan?.released"> It is in the released all-teams summary.</template>
+            <template v-if="!isPlanAdmin">Ask the super admin or Admin if it must be corrected.</template>
+          </span>
+        </div>
+        <div v-else-if="releasedForMe" class="plan-lock-banner" role="status">
+          <span class="plan-lock-banner__icon" aria-hidden="true">📢</span>
+          <span>
+            <strong>Released to all teams.</strong>
+            It was shared with everyone on Friday at 5 PM, so only the super admin or Admin can change it now.
           </span>
         </div>
         <p v-else-if="isEditing" class="plan-edit-note">
@@ -58,7 +66,7 @@
               min="0"
               step="0.01"
               required
-              :disabled="isLocked"
+              :disabled="isReadOnly"
             />
           </div>
 
@@ -68,7 +76,7 @@
             <ReportRichEditor
               v-model="formData.note"
               class="plan-note-editor"
-              :disabled="isLocked"
+              :disabled="isReadOnly"
             />
           </div>
 
@@ -79,11 +87,11 @@
               class="btn-cancel"
               @click="close"
             >
-              {{ isLocked ? 'Close' : 'Cancel' }}
+              {{ isReadOnly ? 'Close' : 'Cancel' }}
             </button>
 
             <button
-              v-if="isLocked && isSuperAdmin"
+              v-if="isLocked && isPlanAdmin"
               type="button"
               class="btn-unlock"
               :disabled="unlocking"
@@ -93,7 +101,7 @@
             </button>
 
             <button
-              v-if="!isLocked"
+              v-if="!isReadOnly"
               type="submit"
               class="btn-primary"
               :disabled="saving || !isValid"
@@ -158,10 +166,13 @@ const saving = ref(false);
 const isEditing = computed(() => !!props.plan?._id);
 
 const authStore = useAuthStore();
-/** Only the super admin may unlock a submitted plan. */
-const isSuperAdmin = computed(() => hasAnyRole(authStore.user, [ROLES.SUPER_ADMIN]));
+/** Super admin or Admin: may unlock a submitted plan and change a released one. */
+const isPlanAdmin = computed(() => hasAnyRole(authStore.user, [ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN]));
 /** Submitted plans are read-only; plans saved before locking existed are not. */
 const isLocked = computed(() => isEditing.value && !!props.plan?.submittedAt);
+/** Released on Friday 5 PM: unlocked or not, only a plan administrator may change it. */
+const releasedForMe = computed(() => isEditing.value && !!props.plan?.released && !isPlanAdmin.value);
+const isReadOnly = computed(() => isLocked.value || releasedForMe.value);
 const submittedLabel = computed(() => {
   const at = props.plan?.submittedAt;
   return at ? new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
@@ -194,7 +205,7 @@ const confirmRows = computed(() => [
 
 /** The form's Submit opens the confirmation; the plan is sent only from there. */
 const requestSubmit = () => {
-  if (isLocked.value || !isValid.value) return;
+  if (isReadOnly.value || !isValid.value) return;
   confirmOpen.value = true;
 };
 
