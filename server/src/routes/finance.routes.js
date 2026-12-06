@@ -28,6 +28,7 @@ import {
 } from "../utils/financeCalculations.js";
 import dotenv from "dotenv";
 import FinancePeriod from "../models/FinancePeriod.js";
+import { toCents, leftToPlan, weekBudgetProblem } from "../utils/planBudget.js";
 import Group from "../models/Group.js";
 import * as financeOverviewController from "../controllers/financeOverviewController.js";
 import {
@@ -2011,6 +2012,82 @@ router.get(
 );
 
 // ============================================
+// PLAN LOCKING AND WEEK BUDGET
+// ============================================
+//
+// Monthly and week plans are submitted once and are then read-only; only the
+// super admin can unlock one. A member's week targets in a month must add up
+// exactly to their monthly plan: the running total may never go over it, and
+// the month's last unplanned week must take exactly what is left.
+
+const planLockedResponse = (res, what) =>
+  res
+    .status(409)
+    .json(
+      createErrorResponse(
+        "PLAN_LOCKED",
+        `This ${what} was submitted and can no longer be changed. Ask the super admin to unlock it.`,
+        409,
+      ),
+    );
+
+/** Sum of a member's week targets in a month (optionally leaving one plan out). */
+const weekGoalsInMonth = async (userId, month, excludePlanId = null) => {
+  const periods = await FinancePeriod.find({ month }).select("_id").lean();
+  if (!periods.length) return 0;
+  const filter = { userId, periodId: { $in: periods.map((p) => p._id) } };
+  if (excludePlanId) filter._id = { $ne: excludePlanId };
+  const plans = await PeriodicFinancialPlan.find(filter).select("periodicFinancialGoal").lean();
+  return plans.reduce((sum, p) => sum + (Number(p.periodicFinancialGoal) || 0), 0);
+};
+
+/**
+ * What a member may still plan for one week of a month.
+ *   monthlyGoal / monthlySubmitted  the member's monthly plan (null when none)
+ *   plannedOther                    week targets already set in the other weeks
+ *   left                            monthly plan minus plannedOther (never below 0)
+ *   isLastOpenWeek                  every other week of the month already has a target,
+ *                                   so this one must take exactly `left`
+ */
+const weekBudgetFor = async (userId, periodId, excludePlanId = null) => {
+  const period = await FinancePeriod.findById(periodId).select("_id month").lean();
+  if (!period) return null;
+  const [monthly, monthPeriods] = await Promise.all([
+    MonthlyFinancialPlan.findOne({ userId, month: period.month })
+      .select("monthlyFinancialGoal submittedAt")
+      .lean(),
+    FinancePeriod.find({ month: period.month }).select("_id").lean(),
+  ]);
+  const otherPeriodIds = monthPeriods
+    .map((p) => String(p._id))
+    .filter((id) => id !== String(period._id));
+  const filter = { userId, periodId: { $in: otherPeriodIds } };
+  if (excludePlanId) filter._id = { $ne: excludePlanId };
+  const others = otherPeriodIds.length
+    ? await PeriodicFinancialPlan.find(filter).select("periodId periodicFinancialGoal").lean()
+    : [];
+  const plannedOther = others.reduce((sum, p) => sum + (Number(p.periodicFinancialGoal) || 0), 0);
+  const plannedPeriods = new Set(others.map((p) => String(p.periodId)));
+  const monthlyGoal = monthly ? Number(monthly.monthlyFinancialGoal) || 0 : null;
+  return {
+    month: period.month,
+    monthlyGoal,
+    monthlySubmitted: !!monthly?.submittedAt,
+    plannedOther,
+    left: leftToPlan(monthlyGoal, plannedOther),
+    isLastOpenWeek: otherPeriodIds.every((id) => plannedPeriods.has(id)),
+  };
+};
+
+/** Only the super admin may unlock a submitted plan. */
+const requireSuperAdminUnlock = (req, res, next) => {
+  if (isSuperAdminRole(req.user?.role, req.user?.degree)) return next();
+  return res
+    .status(403)
+    .json(createErrorResponse("ACCESS_DENIED", "Only the super admin can unlock a submitted plan", 403));
+};
+
+// ============================================
 // MONTHLY FINANCIAL PLAN ROUTES
 // ============================================
 
@@ -2073,12 +2150,29 @@ router.post(
           );
       }
 
+      // Weeks planned before the month existed must fit inside it.
+      const plannedWeeks = await weekGoalsInMonth(validatedData.userId, validatedData.month);
+      if (toCents(validatedData.monthlyFinancialGoal) < toCents(plannedWeeks)) {
+        return res
+          .status(400)
+          .json(
+            createErrorResponse(
+              "MONTH_BELOW_WEEKS",
+              `The weeks of this month already add up to ${plannedWeeks}, so the monthly plan cannot be less than that.`,
+              400,
+            ),
+          );
+      }
+
       const plan = new MonthlyFinancialPlan({
         userId: validatedData.userId,
         month: validatedData.month,
         monthlyFinancialGoal: validatedData.monthlyFinancialGoal,
         note: validatedData.note || "",
         periodicPlanIds: [],
+        // Creating a plan submits it: it is read-only from now on.
+        submittedAt: new Date(),
+        submittedBy: req.user?._id || null,
       });
 
       await plan.save();
@@ -2172,7 +2266,25 @@ router.put(
         }
       }
 
+      if (plan.submittedAt) return planLockedResponse(res, "monthly plan");
+
       const validatedData = updateMonthlyPlanSchema.parse(req.body);
+
+      // The weeks already planned in this month must still fit inside it.
+      if (validatedData.monthlyFinancialGoal !== undefined) {
+        const weeks = await weekGoalsInMonth(plan.userId, plan.month);
+        if (toCents(validatedData.monthlyFinancialGoal) < toCents(weeks)) {
+          return res
+            .status(400)
+            .json(
+              createErrorResponse(
+                "MONTH_BELOW_WEEKS",
+                `The weeks of this month already add up to ${weeks}, so the monthly plan cannot be less than that.`,
+                400,
+              ),
+            );
+        }
+      }
 
       // Store old values for audit
       const oldValues = {
@@ -2187,6 +2299,9 @@ router.put(
       if (validatedData.note !== undefined) {
         plan.note = validatedData.note;
       }
+      // Saving submits the plan: read-only from now on.
+      plan.submittedAt = new Date();
+      plan.submittedBy = req.user?._id || null;
 
       await plan.save();
       await plan.populate("userId", "email name");
@@ -2229,6 +2344,35 @@ router.put(
     }
   },
 );
+
+// POST /finance/monthly-plans/:id/unlock - Super admin makes a submitted plan editable again
+router.post("/monthly-plans/:id/unlock", requireSuperAdminUnlock, async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json(createErrorResponse("VALIDATION_ERROR", "Invalid plan id", 400));
+    }
+    const plan = await MonthlyFinancialPlan.findById(req.params.id);
+    if (!plan) {
+      return res
+        .status(404)
+        .json(createErrorResponse("NOT_FOUND", "Monthly financial plan not found", 404));
+    }
+    plan.submittedAt = null;
+    plan.submittedBy = null;
+    await plan.save();
+    await plan.populate("userId", "email name");
+
+    await auditLog(req, "MONTHLY_FINANCIAL_PLAN_UNLOCK", "MONTHLY_FINANCIAL_PLAN", plan._id.toString(), {
+      ...getRequestMeta(req),
+      userId: String(plan.userId?._id || plan.userId),
+      month: plan.month,
+    });
+
+    res.json(createSuccessResponse({ plan }, "Monthly plan unlocked; it can be changed and submitted again"));
+  } catch (error) {
+    next(error);
+  }
+});
 
 /**
  * The members a finance overview lists, in reading order: by group, the group
@@ -2325,7 +2469,7 @@ router.get("/monthly-plans/matrix", async (req, res, next) => {
           userId: { $in: memberIds },
           month: { $regex: `^${year}-` },
         })
-          .select("_id userId month monthlyFinancialGoal")
+          .select("_id userId month monthlyFinancialGoal submittedAt")
           .lean()
       : [];
 
@@ -2339,6 +2483,7 @@ router.get("/monthly-plans/matrix", async (req, res, next) => {
           userId: String(p.userId),
           month: p.month,
           goal: Number(p.monthlyFinancialGoal) || 0,
+          locked: !!p.submittedAt,
         })),
         ...planEditScope(req.user),
       }),
@@ -3062,11 +3207,23 @@ router.post(
         );
       }
 
+      // Week targets are split from the submitted monthly plan and add up to it.
+      const problem = weekBudgetProblem(
+        await weekBudgetFor(data.userId, data.periodId),
+        data.periodicFinancialGoal
+      );
+      if (problem) {
+        return res.status(400).json(createErrorResponse(problem.code, problem.message, 400));
+      }
+
       const periodicPlan = await PeriodicFinancialPlan.create({
         userId: data.userId,
         periodId: data.periodId,
         periodicFinancialGoal: data.periodicFinancialGoal,
         note: data.note || '',
+        // Creating a week plan submits it: read-only from now on.
+        submittedAt: new Date(),
+        submittedBy: req.user?._id || null,
       });
 
       await periodicPlan.populate([
@@ -3124,6 +3281,20 @@ router.put(
         );
       }
 
+      if (periodicPlan.submittedAt) return planLockedResponse(res, 'week plan');
+
+      // The target (and week) after this change must still fit the month.
+      const nextPeriodId = data.periodId || String(periodicPlan.periodId);
+      const nextGoal =
+        data.periodicFinancialGoal !== undefined ? data.periodicFinancialGoal : periodicPlan.periodicFinancialGoal;
+      const problem = weekBudgetProblem(
+        await weekBudgetFor(periodicPlan.userId, nextPeriodId, periodicPlan._id),
+        nextGoal
+      );
+      if (problem) {
+        return res.status(400).json(createErrorResponse(problem.code, problem.message, 400));
+      }
+
       // ✅ Change periodId (safe reassignment)
       if (data.periodId && data.periodId !== periodicPlan.periodId.toString()) {
         const newPeriod = await FinancePeriod.findById(data.periodId);
@@ -3160,6 +3331,9 @@ router.put(
       if (data.note !== undefined) {
         periodicPlan.note = data.note;
       }
+      // Saving submits the week plan: read-only from now on.
+      periodicPlan.submittedAt = new Date();
+      periodicPlan.submittedBy = req.user?._id || null;
 
       await periodicPlan.save();
       await periodicPlan.populate([
@@ -3187,6 +3361,63 @@ router.put(
     }
   }
 );
+/**
+ * GET /finance/periodic-plans/budget?userId=&periodId=[&planId=]
+ *
+ * What a member may still plan for one week: the monthly plan, the targets in
+ * the month's other weeks, what is left, and whether this is the last open week
+ * (which must take exactly what is left). planId leaves that plan out (editing).
+ */
+router.get('/periodic-plans/budget', async (req, res, next) => {
+  try {
+    const { userId, periodId, planId } = req.query;
+    if (!mongoose.isValidObjectId(userId) || !mongoose.isValidObjectId(periodId)) {
+      return res.status(400).json(createErrorResponse('VALIDATION_ERROR', 'userId and periodId are required', 400));
+    }
+    const budget = await weekBudgetFor(
+      userId,
+      periodId,
+      mongoose.isValidObjectId(planId) ? planId : null
+    );
+    if (!budget) {
+      return res.status(404).json(createErrorResponse('PERIOD_NOT_FOUND', 'Period not found', 404));
+    }
+    res.json(createSuccessResponse({ budget }));
+  } catch (error) {
+    next(error);
+  }
+});
+
+// POST /finance/periodic-plans/:id/unlock - Super admin makes a submitted week plan editable again
+router.post('/periodic-plans/:id/unlock', requireSuperAdminUnlock, async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      return res.status(400).json(createErrorResponse('VALIDATION_ERROR', 'Invalid plan id', 400));
+    }
+    const periodicPlan = await PeriodicFinancialPlan.findById(req.params.id);
+    if (!periodicPlan) {
+      return res.status(404).json(createErrorResponse('NOT_FOUND', 'Week plan not found', 404));
+    }
+    periodicPlan.submittedAt = null;
+    periodicPlan.submittedBy = null;
+    await periodicPlan.save();
+    await periodicPlan.populate([
+      { path: 'userId', select: 'email name group' },
+      { path: 'periodId' },
+    ]);
+
+    await auditLog(req, 'PERIODIC_FINANCIAL_PLAN_UNLOCK', 'PERIODIC_FINANCIAL_PLAN', periodicPlan._id.toString(), {
+      ...getRequestMeta(req),
+      userId: String(periodicPlan.userId?._id || periodicPlan.userId),
+      periodId: String(periodicPlan.periodId?._id || periodicPlan.periodId),
+    });
+
+    res.json(createSuccessResponse({ periodicPlan }, 'Week plan unlocked; it can be changed and submitted again'));
+  } catch (error) {
+    next(error);
+  }
+});
+
 /**
  * GET /finance/periodic-plans/matrix?month=YYYY-MM[&groupId=]
  *
@@ -3217,12 +3448,12 @@ router.get('/periodic-plans/matrix', async (req, res, next) => {
             userId: { $in: memberIds },
             periodId: { $in: periods.map((p) => p._id) },
           })
-            .select('_id userId periodId periodicFinancialGoal')
+            .select('_id userId periodId periodicFinancialGoal submittedAt')
             .lean()
         : [],
       memberIds.length
         ? MonthlyFinancialPlan.find({ userId: { $in: memberIds }, month })
-            .select('userId monthlyFinancialGoal')
+            .select('userId monthlyFinancialGoal submittedAt')
             .lean()
         : [],
     ]);
@@ -3274,10 +3505,12 @@ router.get('/periodic-plans/matrix', async (req, res, next) => {
           periodId: String(p.periodId),
           goal: Number(p.periodicFinancialGoal) || 0,
           income: income.get(`${p.userId}|${p.periodId}`) || 0,
+          locked: !!p.submittedAt,
         })),
         monthlyGoals: monthlyPlans.map((p) => ({
           userId: String(p.userId),
           goal: Number(p.monthlyFinancialGoal) || 0,
+          submitted: !!p.submittedAt,
         })),
         ...planEditScope(req.user),
       }),

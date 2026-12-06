@@ -90,8 +90,12 @@
               >
                 <button v-if="canEditRow(row)" type="button" class="mp-cell" :title="cellTitle(row, m)">
                   {{ row.goals[m.key] ? money(row.goals[m.key]) : '—' }}
+                  <span v-if="row.plans[m.key]?.locked" class="plan-lock" aria-label="Submitted">🔒</span>
                 </button>
-                <span v-else>{{ row.goals[m.key] ? money(row.goals[m.key]) : '—' }}</span>
+                <span v-else>
+                  {{ row.goals[m.key] ? money(row.goals[m.key]) : '—' }}
+                  <span v-if="row.plans[m.key]?.locked" class="plan-lock" aria-label="Submitted">🔒</span>
+                </span>
               </td>
 
             </tr>
@@ -103,9 +107,10 @@
 
       <p class="mp-legend">
         <template v-if="canEdit">
-          Click any month to set or change that member's goal<template v-if="editableGroup"> in your own team</template>.
+          Click any month to set that member's goal<template v-if="editableGroup"> in your own team</template>.
         </template>
         Each cell is that member's own plan for the month. Results and totals live in Summarize.
+        🔒 marks a submitted plan: it can no longer be changed (the super admin can unlock it).
       </p>
     </template>
 
@@ -205,7 +210,7 @@ const goalsByUser = computed(() => {
     const monthKey = String(cell.month || '').slice(5, 7);
     if (!monthKey) continue;
     const row = map.get(cell.userId) || map.set(cell.userId, {}).get(cell.userId);
-    row[monthKey] = { goal: cell.goal, planId: cell.planId };
+    row[monthKey] = { goal: cell.goal, planId: cell.planId, locked: !!cell.locked };
   }
   return map;
 });
@@ -270,8 +275,11 @@ const totals = computed(() => {
 /** A boss may set their own team's goals; a super admin anyone's. */
 const canEditRow = (row) => canEdit.value && (editableGroup.value === null || row.group === editableGroup.value);
 
-const cellTitle = (row, month) =>
-  `${row.name} · ${month.label} ${year.value} — ${row.goals[month.key] ? `${money(row.goals[month.key])}, click to change` : 'no plan, click to set one'}`;
+const cellTitle = (row, month) => {
+  const head = `${row.name} · ${month.label} ${year.value} — `;
+  if (row.plans[month.key]?.locked) return `${head}${money(row.goals[month.key])}, submitted (read-only)`;
+  return `${head}${row.goals[month.key] ? `${money(row.goals[month.key])}, not submitted yet: click to submit` : 'no plan, click to set one'}`;
+};
 
 /** Clicking a month opens that member's plan, loading the saved one first. */
 async function openCell(row, month) {
@@ -664,4 +672,7 @@ function exportCsv() {
   font-size: var(--font-size-xs);
   color: var(--text-tertiary);
 }
+
+/* Submitted plans are read-only (super admin can unlock). */
+.plan-lock { margin-left: 3px; font-size: 0.7em; opacity: 0.75; }
 </style>

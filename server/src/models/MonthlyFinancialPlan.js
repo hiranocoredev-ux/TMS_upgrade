@@ -36,7 +36,14 @@ const monthlyFinancialPlanSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: 'PeriodicFinancialPlan',
     default: []
-  }]
+  }],
+  /**
+   * Set when the plan is submitted: from then on it is read-only until the
+   * super admin unlocks it. Plans saved before locking existed have none and
+   * stay editable until they are next submitted.
+   */
+  submittedAt: { type: Date, default: null },
+  submittedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }
 }, {
   timestamps: { createdAt: true, updatedAt: true }
 });

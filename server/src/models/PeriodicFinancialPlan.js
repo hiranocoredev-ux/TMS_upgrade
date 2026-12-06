@@ -29,7 +29,11 @@ const periodicFinancialPlanSchema = new mongoose.Schema({
   note: {
     type: String,
     default: ''
-  }
+  },
+
+  /** Set on submit: read-only from then on until the super admin unlocks it. */
+  submittedAt: { type: Date, default: null },
+  submittedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null }
 }, {
   timestamps: true
 });

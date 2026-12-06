@@ -2,12 +2,24 @@
   <div v-if="isOpen" class="modal-overlay">
     <div class="modal-content" @click.stop>
       <div class="modal-header">
-        <h2>{{ isEditing ? 'Edit Monthly Plan' : 'Create Monthly Plan' }}</h2>
+        <h2>{{ isLocked ? 'Monthly Plan' : isEditing ? 'Edit Monthly Plan' : 'Create Monthly Plan' }}</h2>
         <button @click="close" class="modal-close">×</button>
       </div>
 
       <div class="modal-body">
-        <form @submit.prevent="save">
+        <div v-if="isLocked" class="plan-lock-banner" role="status">
+          <span class="plan-lock-banner__icon" aria-hidden="true">🔒</span>
+          <span>
+            <strong>Submitted{{ submittedLabel ? ` on ${submittedLabel}` : '' }}.</strong>
+            This plan can no longer be changed.
+            <template v-if="!isSuperAdmin">Ask the super admin if it must be corrected.</template>
+          </span>
+        </div>
+        <p v-else-if="isEditing" class="plan-edit-note">
+          Not submitted yet. It locks when you submit it.
+        </p>
+
+        <form @submit.prevent="requestSubmit">
           <!-- User (only show when editing or if no selectedUserId) -->
           <div v-if="isEditing || !selectedUserId" class="form-group">
             <label>User *</label>
@@ -46,6 +58,7 @@
               min="0"
               step="0.01"
               required
+              :disabled="isLocked"
             />
           </div>
 
@@ -55,6 +68,7 @@
             <ReportRichEditor
               v-model="formData.note"
               class="plan-note-editor"
+              :disabled="isLocked"
             />
           </div>
 
@@ -65,19 +79,39 @@
               class="btn-cancel"
               @click="close"
             >
-              Cancel
+              {{ isLocked ? 'Close' : 'Cancel' }}
             </button>
 
             <button
+              v-if="isLocked && isSuperAdmin"
+              type="button"
+              class="btn-unlock"
+              :disabled="unlocking"
+              @click="unlock"
+            >
+              {{ unlocking ? 'Unlocking…' : '🔓 Unlock' }}
+            </button>
+
+            <button
+              v-if="!isLocked"
               type="submit"
               class="btn-primary"
               :disabled="saving || !isValid"
             >
-              {{ saving ? 'Saving…' : 'Save' }}
+              Submit plan
             </button>
           </div>
         </form>
       </div>
+
+      <PlanSubmitConfirm
+        :open="confirmOpen"
+        title="Submit this monthly plan?"
+        :rows="confirmRows"
+        :busy="saving"
+        @cancel="confirmOpen = false"
+        @confirm="save"
+      />
     </div>
   </div>
 </template>
@@ -88,6 +122,11 @@ import { useFinance } from '../../composables/useFinance';
 import { fetchUsers } from '../../services/users';
 import MonthSelector from './MonthSelector.vue';
 import ReportRichEditor from '../reports/ReportRichEditor.vue';
+import PlanSubmitConfirm from './PlanSubmitConfirm.vue';
+import { unlockMonthlyPlan, apiErrorMessage } from '../../services/finance';
+import { useAuthStore } from '../../composables/useAuth';
+import { hasAnyRole } from '../../utils/permissions';
+import { ROLES } from '../../constants/roles';
 
 const props = defineProps({
   isOpen: {
@@ -117,6 +156,61 @@ const users = ref([]);
 const saving = ref(false);
 
 const isEditing = computed(() => !!props.plan?._id);
+
+const authStore = useAuthStore();
+/** Only the super admin may unlock a submitted plan. */
+const isSuperAdmin = computed(() => hasAnyRole(authStore.user, [ROLES.SUPER_ADMIN]));
+/** Submitted plans are read-only; plans saved before locking existed are not. */
+const isLocked = computed(() => isEditing.value && !!props.plan?.submittedAt);
+const submittedLabel = computed(() => {
+  const at = props.plan?.submittedAt;
+  return at ? new Date(at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : '';
+});
+
+const confirmOpen = ref(false);
+const unlocking = ref(false);
+
+const memberName = computed(() => {
+  const id = props.selectedUserId || formData.value.userId;
+  const planUser = props.plan?.userId;
+  if (planUser && typeof planUser === 'object' && String(planUser._id) === String(id)) {
+    return planUser.name || planUser.email;
+  }
+  const u = users.value.find((x) => String(x.id) === String(id));
+  return u ? u.name || u.email : '—';
+});
+const monthName = (key) => {
+  const [y, m] = String(key || '').split('-').map(Number);
+  if (!y || !m) return key || '—';
+  return new Date(Date.UTC(y, m - 1, 1)).toLocaleDateString(undefined, { month: 'long', year: 'numeric', timeZone: 'UTC' });
+};
+const money = (value) =>
+  new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 }).format(Number(value) || 0);
+const confirmRows = computed(() => [
+  { label: 'Member', value: memberName.value },
+  { label: 'Month', value: monthName(formData.value.month) },
+  { label: 'Monthly financial goal', value: money(formData.value.monthlyFinancialGoal), strong: true },
+]);
+
+/** The form's Submit opens the confirmation; the plan is sent only from there. */
+const requestSubmit = () => {
+  if (isLocked.value || !isValid.value) return;
+  confirmOpen.value = true;
+};
+
+const unlock = async () => {
+  if (!props.plan?._id || unlocking.value) return;
+  unlocking.value = true;
+  try {
+    await unlockMonthlyPlan(props.plan._id);
+    emit('saved');
+    close();
+  } catch (err) {
+    alert(apiErrorMessage(err, 'Could not unlock the plan'));
+  } finally {
+    unlocking.value = false;
+  }
+};
 
 const formData = ref({
   userId: '',
@@ -192,11 +286,13 @@ const save = async () => {
       });
     }
 
+    confirmOpen.value = false;
     emit('saved');
     close();
   } catch (err) {
     console.error('Error saving monthly plan:', err);
-    alert(err.message || 'Failed to save monthly plan');
+    confirmOpen.value = false;
+    alert(apiErrorMessage(err, 'Failed to submit the monthly plan'));
   } finally {
     saving.value = false;
   }
@@ -217,6 +313,7 @@ const firstInput = ref(null);
 
 // Focus first input when modal opens
 watch(() => props.isOpen, async (isOpen) => {
+  if (!isOpen) confirmOpen.value = false;
   if (isOpen) {
     await nextTick();
     // Focus user field if visible
@@ -392,4 +489,37 @@ onMounted(() => {
 .btn-cancel:hover {
   background: var(--bg-secondary);
 }
+
+/* ── Submitted (locked) plans ── */
+.plan-lock-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 16px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.35);
+  background: rgba(217, 119, 6, 0.08);
+  font-size: 0.85rem;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+.plan-lock-banner__icon { flex: none; }
+.plan-edit-note {
+  margin: 0 0 14px;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+.btn-unlock {
+  padding: 10px 20px;
+  background: transparent;
+  color: #b45309;
+  border: 1px solid rgba(217, 119, 6, 0.55);
+  border-radius: 6px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.btn-unlock:hover:not(:disabled) { background: rgba(217, 119, 6, 0.08); }
+.btn-unlock:disabled { opacity: 0.6; cursor: not-allowed; }
+input:disabled { opacity: 0.75; cursor: not-allowed; }
 </style>

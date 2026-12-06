@@ -108,7 +108,10 @@
                 @click="canEditRow(row) && openCell(row, p)"
               >
                 <span class="wp-cell">
-                  <span class="wp-cell__goal">{{ row.weeks[p.id]?.goal ? money(row.weeks[p.id].goal) : '—' }}</span>
+                  <span class="wp-cell__goal">
+                    {{ row.weeks[p.id]?.goal ? money(row.weeks[p.id].goal) : '—' }}
+                    <span v-if="row.weeks[p.id]?.locked" class="plan-lock" aria-label="Submitted">🔒</span>
+                  </span>
                   <span v-if="row.weeks[p.id]?.income" class="wp-cell__income">{{ money(row.weeks[p.id].income) }} in</span>
                 </span>
               </td>
@@ -126,7 +129,9 @@
           Click a week to set that member's target<template v-if="editableGroup"> in your own team</template>.
         </template>
         Each cell is that week's own target, with the income booked in it underneath.
-        <strong>Month plan</strong> is the member's plan for the month, for reference.
+        <strong>Month plan</strong> is the member's plan for the month: the week targets must add up to it exactly,
+        so the last unplanned week takes whatever is left. A week can be planned once the monthly plan is submitted.
+        🔒 marks a submitted week plan: it can no longer be changed (the super admin can unlock it).
         The latest week of the month is the active one.
       </p>
     </template>
@@ -258,7 +263,12 @@ const rows = computed(() =>
     for (const period of periods.value) {
       const cell = cells.value.find((c) => c.userId === member.id && c.periodId === period.id);
       const found = cells.value.filter((c) => c.userId === member.id && c.periodId === period.id)[0];
-      weeks[period.id] = { goal: cell?.goal || 0, income: found?.income || 0, planId: cell?.planId || '' };
+      weeks[period.id] = {
+        goal: cell?.goal || 0,
+        income: found?.income || 0,
+        planId: cell?.planId || '',
+        locked: !!cell?.locked,
+      };
       weekTotal += weeks[period.id].goal;
       income += weeks[period.id].income;
     }
@@ -797,4 +807,7 @@ tbody .c-week.is-active {
   color: var(--text-tertiary);
   line-height: 1.7;
 }
+
+/* Submitted plans are read-only (super admin can unlock). */
+.plan-lock { margin-left: 3px; font-size: 0.7em; opacity: 0.75; }
 </style>

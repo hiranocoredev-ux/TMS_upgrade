@@ -230,6 +230,34 @@ export const updateMonthlyPlan = async (id, planData) => {
   return response.data;
 };
 
+/** Super admin: make a submitted monthly plan editable again. */
+export const unlockMonthlyPlan = async (id) => {
+  const response = await apiClient.post(`/finance/monthly-plans/${id}/unlock`);
+  return response.data;
+};
+
+/** Super admin: make a submitted week plan editable again. */
+export const unlockPeriodicPlan = async (id) => {
+  const response = await apiClient.post(`/finance/periodic-plans/${id}/unlock`);
+  return response.data;
+};
+
+/**
+ * What a member may still plan for one week: monthly plan, other weeks' targets,
+ * what is left, and whether this is the month's last open week.
+ * @returns {Promise<ApiResponse>} { ok: true, data: { budget } }
+ */
+export const getPeriodicWeekBudget = async ({ userId, periodId, planId } = {}) => {
+  const response = await apiClient.get('/finance/periodic-plans/budget', {
+    params: { userId, periodId, ...(planId ? { planId } : {}) },
+  });
+  return response.data;
+};
+
+/** The server's message for a failed request, if it sent one. */
+export const apiErrorMessage = (err, fallback = 'Something went wrong') =>
+  err?.response?.data?.message || err?.response?.data?.error?.message || err?.message || fallback;
+
 // ============================================
 // Periodic Financial Plan Endpoints
 // ============================================
