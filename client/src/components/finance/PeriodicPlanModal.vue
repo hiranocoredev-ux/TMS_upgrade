@@ -56,33 +56,23 @@
               step="0.01"
               v-model.number="formData.periodicFinancialGoal"
               required
-              :disabled="isReadOnly || goalFixed"
+              :disabled="isReadOnly"
             />
 
-            <!-- How this week fits the member's monthly plan (weeks must add up to it exactly) -->
-            <div v-if="!isReadOnly && formData.userId && formData.periodId" class="week-budget" aria-live="polite">
-              <p v-if="budgetLoading" class="week-budget__muted">Checking the monthly plan…</p>
-              <p v-else-if="budgetError" class="plan-warning" role="alert">{{ budgetError }}</p>
-              <template v-else-if="budget">
-                <p v-if="budgetBlock" class="plan-warning" role="alert">{{ budgetBlock }}</p>
-                <dl v-else class="week-budget__grid">
-                  <div><dt>Monthly plan</dt><dd>{{ formatMoney(budget.monthlyGoal) }}</dd></div>
-                  <div><dt>Other weeks</dt><dd>{{ formatMoney(budget.plannedOther) }}</dd></div>
-                  <div class="week-budget__left"><dt>Left to plan</dt><dd>{{ formatMoney(budget.left) }}</dd></div>
-                </dl>
-                <p v-if="goalFixed" class="plan-fixed">
-                  This is the month's last unplanned week, so its target is set to what is left —
-                  the weeks then add up exactly to the monthly plan.
-                </p>
-                <p v-else-if="overBudget" class="plan-warning" role="alert">
-                  Too high: the weeks would add up to more than the monthly plan. At most {{ formatMoney(budget.left) }}.
-                </p>
-                <p v-else-if="!budget.weeksComplete" class="plan-fixed">
-                  Split the monthly plan across the month's weeks: enter this week's share.
-                  When the month's last week is planned, the weeks must add up exactly to
-                  {{ formatMoney(budget.monthlyGoal) }}.
-                </p>
-              </template>
+            <!-- For reference only: week targets are independent of the monthly plan -->
+            <div
+              v-if="!isReadOnly && formData.userId && formData.periodId && budget && budget.monthlyGoal !== null"
+              class="week-budget"
+              aria-live="polite"
+            >
+              <dl class="week-budget__grid">
+                <div><dt>Monthly plan</dt><dd>{{ formatMoney(budget.monthlyGoal) }}</dd></div>
+                <div><dt>Other weeks</dt><dd>{{ formatMoney(budget.plannedOther) }}</dd></div>
+                <div class="week-budget__left"><dt>Not yet planned</dt><dd>{{ formatMoney(budget.left) }}</dd></div>
+              </dl>
+              <p class="week-budget__muted">
+                For reference only: the week target is set independently of the monthly plan.
+              </p>
             </div>
 
             <!-- Kept for information: the income still to book this month -->
@@ -304,7 +294,6 @@ const firstInput = ref(null);
 
 /* ── Submitting locks the plan; only the super admin or Admin can unlock it ── */
 const isPlanAdmin = computed(() => hasAnyRole(authStore.user, [ROLES.SUPER_ADMIN, ROLES.SYSTEM_ADMIN]));
-const isSuperAdminUser = computed(() => hasAnyRole(authStore.user, [ROLES.SUPER_ADMIN]));
 const isLocked = computed(() => isEditing.value && !!props.plan?.submittedAt);
 /** Released on Friday 5 PM: unlocked or not, only a plan administrator may change it. */
 const releasedForMe = computed(() => isEditing.value && !!props.plan?.released && !isPlanAdmin.value);
@@ -316,29 +305,21 @@ const submittedLabel = computed(() => {
 const confirmOpen = ref(false);
 const unlocking = ref(false);
 
-/* ── The week's share of the monthly plan (the weeks add up to it exactly) ── */
+/* ── The month's figures around this week, shown for reference only ── */
 const budget = ref(null);
-const budgetLoading = ref(false);
-const budgetError = ref('');
-const cents = (value) => Math.round((Number(value) || 0) * 100);
 
 let budgetRequest = 0;
 async function loadBudget() {
   const { userId, periodId } = formData.value;
   budget.value = null;
-  budgetError.value = '';
   if (!props.isOpen || isReadOnly.value || !userId || !periodId) return;
   const ticket = ++budgetRequest;
-  budgetLoading.value = true;
   try {
     const res = await getPeriodicWeekBudget({ userId, periodId, planId: props.plan?._id });
     if (ticket !== budgetRequest) return; // a newer member / week was picked meanwhile
     budget.value = res?.data?.budget || null;
-  } catch (err) {
-    if (ticket !== budgetRequest) return;
-    budgetError.value = apiErrorMessage(err, 'Could not check the monthly plan.');
-  } finally {
-    if (ticket === budgetRequest) budgetLoading.value = false;
+  } catch {
+    // Reference figures only: the week can be submitted without them.
   }
 }
 watch(
@@ -347,42 +328,11 @@ watch(
   { immediate: true },
 );
 
-/** Why this week cannot be planned yet (no submitted monthly plan), or ''. */
-const budgetBlock = computed(() => {
-  const b = budget.value;
-  if (!b) return '';
-  if (b.monthlyGoal === null) {
-    return "This member has no monthly plan for this month yet. Create and submit it first — the week targets are split from it.";
-  }
-  if (!b.monthlySubmitted) {
-    return "This member's monthly plan for this month is not submitted yet. Submit it first — the week targets are split from it.";
-  }
-  // The weeks already add up to the monthly plan: only the super admin adds entries.
-  if (b.fullyPlanned && !isEditing.value && !isSuperAdminUser.value) {
-    return `This member's week plans already add up to the monthly plan (${formatMoney(b.monthlyGoal)}). Only the super admin can add further entries.`;
-  }
-  return '';
-});
-/** The month's last unplanned week takes exactly what is left. */
-const goalFixed = computed(() => !isReadOnly.value && !!budget.value && !budgetBlock.value && budget.value.isLastOpenWeek);
-watch(
-  () => [goalFixed.value, budget.value?.left],
-  () => {
-    if (goalFixed.value) formData.value.periodicFinancialGoal = budget.value.left;
-  },
-);
-const overBudget = computed(
-  () => !!budget.value && !budgetBlock.value && cents(formData.value.periodicFinancialGoal) > cents(budget.value.left),
-);
+/* Week targets are independent of the monthly plan: the figures above never block submitting. */
 const canSubmit = computed(
   () =>
     !isReadOnly.value &&
     !saving.value &&
-    !budgetLoading.value &&
-    !budgetError.value &&
-    !!budget.value &&
-    !budgetBlock.value &&
-    !overBudget.value &&
     !!formData.value.userId &&
     !!formData.value.periodId &&
     Number(formData.value.periodicFinancialGoal) >= 0,

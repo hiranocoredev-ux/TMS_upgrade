@@ -28,7 +28,7 @@ import {
 } from "../utils/financeCalculations.js";
 import dotenv from "dotenv";
 import FinancePeriod from "../models/FinancePeriod.js";
-import { toCents, leftToPlan, weekBudgetProblem, weeksCoverMonth, monthFullyPlanned } from "../utils/planBudget.js";
+import { leftToPlan, weeksCoverMonth, monthFullyPlanned } from "../utils/planBudget.js";
 import { monthEndDateKey } from "../utils/businessMonth.js";
 import Group from "../models/Group.js";
 import * as financeOverviewController from "../controllers/financeOverviewController.js";
@@ -2014,13 +2014,12 @@ router.get(
 );
 
 // ============================================
-// PLAN LOCKING AND WEEK BUDGET
+// PLAN LOCKING AND WEEK FIGURES
 // ============================================
 //
 // Monthly and week plans are submitted once and are then read-only; only the
-// super admin or Admin can unlock one. A member's week targets in a month must add up
-// exactly to their monthly plan: the running total may never go over it, and
-// the month's last unplanned week must take exactly what is left.
+// super admin or Admin can unlock one. Week targets are entered independently
+// of the monthly plan; the week dialog shows the monthly figures for reference.
 
 const planLockedResponse = (res, what) =>
   res
@@ -2033,18 +2032,9 @@ const planLockedResponse = (res, what) =>
       ),
     );
 
-/** Sum of a member's week targets in a month (optionally leaving one plan out). */
-const weekGoalsInMonth = async (userId, month, excludePlanId = null) => {
-  const periods = await FinancePeriod.find({ month }).select("_id").lean();
-  if (!periods.length) return 0;
-  const filter = { userId, periodId: { $in: periods.map((p) => p._id) } };
-  if (excludePlanId) filter._id = { $ne: excludePlanId };
-  const plans = await PeriodicFinancialPlan.find(filter).select("periodicFinancialGoal").lean();
-  return plans.reduce((sum, p) => sum + (Number(p.periodicFinancialGoal) || 0), 0);
-};
-
 /**
- * What a member may still plan for one week of a month.
+ * The month's figures around one week, shown in the week dialog for reference
+ * only (week targets are independent of the monthly plan).
  *   monthlyGoal / monthlySubmitted  the member's monthly plan (null when none)
  *   plannedOther                    week targets already set in the other weeks
  *   left                            monthly plan minus plannedOther (never below 0)
@@ -2094,18 +2084,6 @@ const weekBudgetFor = async (userId, periodId, excludePlanId = null) => {
   budget.fullyPlanned = monthFullyPlanned(budget);
   return budget;
 };
-
-/** Once a member's weeks add up to the monthly plan, only the super admin adds entries. */
-const monthFullyPlannedResponse = (res) =>
-  res
-    .status(403)
-    .json(
-      createErrorResponse(
-        "MONTH_FULLY_PLANNED",
-        "This member's week plans already add up to the monthly plan. Only the super admin can add further entries.",
-        403,
-      ),
-    );
 
 // ============================================
 // WEEKLY RELEASE (FRIDAY 5 PM US EASTERN)
@@ -2263,19 +2241,6 @@ router.post(
           );
       }
 
-      // Weeks planned before the month existed must fit inside it.
-      const plannedWeeks = await weekGoalsInMonth(validatedData.userId, validatedData.month);
-      if (toCents(validatedData.monthlyFinancialGoal) < toCents(plannedWeeks)) {
-        return res
-          .status(400)
-          .json(
-            createErrorResponse(
-              "MONTH_BELOW_WEEKS",
-              `The weeks of this month already add up to ${plannedWeeks}, so the monthly plan cannot be less than that.`,
-              400,
-            ),
-          );
-      }
 
       const plan = new MonthlyFinancialPlan({
         userId: validatedData.userId,
@@ -2386,22 +2351,6 @@ router.put(
       }
 
       const validatedData = updateMonthlyPlanSchema.parse(req.body);
-
-      // The weeks already planned in this month must still fit inside it.
-      if (validatedData.monthlyFinancialGoal !== undefined) {
-        const weeks = await weekGoalsInMonth(plan.userId, plan.month);
-        if (toCents(validatedData.monthlyFinancialGoal) < toCents(weeks)) {
-          return res
-            .status(400)
-            .json(
-              createErrorResponse(
-                "MONTH_BELOW_WEEKS",
-                `The weeks of this month already add up to ${weeks}, so the monthly plan cannot be less than that.`,
-                400,
-              ),
-            );
-        }
-      }
 
       // Store old values for audit
       const oldValues = {
@@ -3343,16 +3292,8 @@ router.post(
         );
       }
 
-      // Week targets are split from the submitted monthly plan and add up to it.
-      const budget = await weekBudgetFor(data.userId, data.periodId);
-      // Once the weeks add up to the monthly plan, only the super admin adds entries.
-      if (budget?.fullyPlanned && !isSuperAdminRole(req.user?.role, req.user?.degree)) {
-        return monthFullyPlannedResponse(res);
-      }
-      const problem = weekBudgetProblem(budget, data.periodicFinancialGoal);
-      if (problem) {
-        return res.status(400).json(createErrorResponse(problem.code, problem.message, 400));
-      }
+      // Week targets are entered independently of the monthly plan: no
+      // monthly plan is needed and the weeks need not add up to it.
 
       const periodicPlan = await PeriodicFinancialPlan.create({
         userId: data.userId,
@@ -3425,17 +3366,7 @@ router.put(
         return planReleasedResponse(res, 'week plan');
       }
 
-      // The target (and week) after this change must still fit the month.
-      const nextPeriodId = data.periodId || String(periodicPlan.periodId);
-      const nextGoal =
-        data.periodicFinancialGoal !== undefined ? data.periodicFinancialGoal : periodicPlan.periodicFinancialGoal;
-      const problem = weekBudgetProblem(
-        await weekBudgetFor(periodicPlan.userId, nextPeriodId, periodicPlan._id),
-        nextGoal
-      );
-      if (problem) {
-        return res.status(400).json(createErrorResponse(problem.code, problem.message, 400));
-      }
+      // Week targets are independent of the monthly plan: no budget check.
 
       // ✅ Change periodId (safe reassignment)
       if (data.periodId && data.periodId !== periodicPlan.periodId.toString()) {
@@ -3505,9 +3436,9 @@ router.put(
 /**
  * GET /finance/periodic-plans/budget?userId=&periodId=[&planId=]
  *
- * What a member may still plan for one week: the monthly plan, the targets in
- * the month's other weeks, what is left, and whether this is the last open week
- * (which must take exactly what is left). planId leaves that plan out (editing).
+ * The month's figures around one week, for reference in the week dialog: the
+ * monthly plan, the targets in the month's other weeks and what is not yet
+ * planned. Nothing here limits the week target. planId leaves that plan out.
  */
 router.get('/periodic-plans/budget', async (req, res, next) => {
   try {

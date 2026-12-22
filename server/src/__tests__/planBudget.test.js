@@ -1,4 +1,4 @@
-import { toCents, leftToPlan, weekBudgetProblem, weeksCoverMonth, monthFullyPlanned } from '../utils/planBudget.js';
+import { toCents, leftToPlan, weeksCoverMonth, monthFullyPlanned } from '../utils/planBudget.js';
 
 /** A submitted month of 1000 with 600 already planned in the other weeks. */
 const budget = (over = {}) => ({
@@ -23,39 +23,6 @@ describe('toCents / leftToPlan', () => {
     expect(leftToPlan(1000.1, 0.2)).toBe(999.9);
     expect(leftToPlan(500, 800)).toBe(0);
     expect(leftToPlan(null, 100)).toBeNull();
-  });
-});
-
-describe('weekBudgetProblem', () => {
-  test('a target within what is left fits', () => {
-    expect(weekBudgetProblem(budget(), 250)).toBeNull();
-    expect(weekBudgetProblem(budget(), 400)).toBeNull();
-    expect(weekBudgetProblem(budget(), 0)).toBeNull();
-  });
-
-  test('the weeks may never add up to more than the month', () => {
-    expect(weekBudgetProblem(budget(), 400.01)?.code).toBe('WEEKS_OVER_MONTH');
-  });
-
-  test('the last open week must take exactly what is left', () => {
-    const last = budget({ isLastOpenWeek: true });
-    expect(weekBudgetProblem(last, 400)).toBeNull();
-    expect(weekBudgetProblem(last, 399.99)?.code).toBe('LAST_WEEK_MUST_MATCH');
-    expect(weekBudgetProblem(last, 0)?.code).toBe('LAST_WEEK_MUST_MATCH');
-  });
-
-  test('exact match survives floating point', () => {
-    const last = budget({ monthlyGoal: 0.3, plannedOther: 0.1, left: leftToPlan(0.3, 0.1), isLastOpenWeek: true });
-    expect(weekBudgetProblem(last, 0.2)).toBeNull();
-  });
-
-  test('weeks need a submitted monthly plan first', () => {
-    expect(weekBudgetProblem(budget({ monthlyGoal: null, left: null }), 100)?.code).toBe('MONTHLY_PLAN_MISSING');
-    expect(weekBudgetProblem(budget({ monthlySubmitted: false }), 100)?.code).toBe('MONTHLY_PLAN_NOT_SUBMITTED');
-  });
-
-  test('an unknown period is reported', () => {
-    expect(weekBudgetProblem(null, 100)?.code).toBe('PERIOD_NOT_FOUND');
   });
 });
 
