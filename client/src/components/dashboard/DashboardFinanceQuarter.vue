@@ -25,6 +25,15 @@
             :title="`Q${q} covers ${quarterRangeLabel(year, q)}`"
             @click="selectQuarter(q)"
           >Q{{ q }}</button>
+          <!-- The whole year: every member's Q1–Q4 total -->
+          <button
+            class="cq__q cq__q--year"
+            :class="{ 'cq__q--active': selectedQuarter === YEAR_TAB }"
+            role="tab"
+            :aria-selected="selectedQuarter === YEAR_TAB"
+            :title="`The whole of ${year}, Q1–Q4 (${yearRangeLabel})`"
+            @click="selectQuarter(YEAR_TAB)"
+          >Year</button>
         </div>
       </div>
     </div>
@@ -47,7 +56,7 @@
       <div v-if="loading" class="cq__state">Counting the treasure…</div>
       <div v-else-if="error" class="cq__state cq__state--error">{{ error }}</div>
       <div v-else-if="ranked.length === 0" class="cq__state">
-        No profit recorded for {{ year }} · Q{{ selectedQuarter }}.
+        No profit recorded for {{ year }} · {{ periodLabel }}.
       </div>
 
       <!-- Ranked money piles, sitting on the floor (scaled to fit width) -->
@@ -149,7 +158,16 @@ const HERO_EXTRA = 14;
 const SKY = 150;
 
 const year = ref(START_YEAR);
+/** The tab after Q4: the whole year (each member's Q1–Q4 total). */
+const YEAR_TAB = 'year';
 const selectedQuarter = ref(currentQuarter()?.quarter || 1);
+const periodLabel = computed(() => (selectedQuarter.value === YEAR_TAB ? 'the whole year' : `Q${selectedQuarter.value}`));
+/** "Jan 6 - Jan 5": from the start of Q1 to the end of Q4. */
+const yearRangeLabel = computed(() => {
+  const start = quarterRangeLabel(year.value, 1).split(' - ')[0];
+  const end = quarterRangeLabel(year.value, 4).split(' - ')[1];
+  return start && end ? `${start} - ${end}` : '';
+});
 const users = ref([]);
 const loading = ref(false);
 const error = ref('');
@@ -169,7 +187,7 @@ const yearOptions = computed(() => {
 const ranked = computed(() => {
   const q = selectedQuarter.value;
   return users.value
-    .map((u) => ({ ...u, _value: Number(u.quarters?.[q]) || 0 }))
+    .map((u) => ({ ...u, _value: Number(q === YEAR_TAB ? u.total : u.quarters?.[q]) || 0 }))
     .sort((a, b) => b._value - a._value);
 });
 
@@ -378,6 +396,8 @@ onBeforeUnmount(() => {
 .cq__quarters { display: inline-flex; gap: 3px; padding: 3px; border-radius: 12px; background: rgba(255, 255, 255, 0.7); border: 1px solid rgba(214, 168, 60, 0.4); }
 .cq__q { border: 0; background: transparent; cursor: pointer; color: #9a7a2e; font-weight: 800; font-size: 0.85rem; padding: 0.42rem 0.85rem; border-radius: 9px; transition: all 0.18s ease; }
 .cq__q:hover { color: #5c4306; transform: translateY(-1px); }
+.cq__q--year { margin-left: 6px; box-shadow: inset 1px 0 0 rgba(214, 168, 60, 0.35); }
+.cq__q--year.cq__q--active { box-shadow: 0 4px 12px rgba(214, 168, 60, 0.5); }
 .cq__q--active { color: #4a3800; background: linear-gradient(135deg, #ffe27a, #f6c945 55%, #d4a017); box-shadow: 0 4px 12px rgba(214, 168, 60, 0.5); }
 
 /* Scene */
